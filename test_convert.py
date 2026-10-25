@@ -68,6 +68,18 @@ async def main():
         help="Качество OCR: high=медленнее но лучше (default: high)",
     )
     parser.add_argument(
+        "--ocr-backend",
+        choices=["auto", "docling", "deepseek", "tesseract"],
+        default="auto",
+        help="OCR backend: auto/docling/deepseek/tesseract (default: auto)",
+    )
+    parser.add_argument(
+        "--ocr-merge-mode",
+        choices=["best", "merge", "deepseek", "docling"],
+        default="best",
+        help="Как выбирать между DeepSeek OCR и Docling (default: best)",
+    )
+    parser.add_argument(
         "--ocr-preprocess",
         choices=["auto", "on", "off"],
         default="auto",
@@ -110,6 +122,24 @@ async def main():
         "--no-docling",
         action="store_true",
         help="Отключить Docling (использовать только OCR)",
+    )
+    parser.add_argument(
+        "--docx-engine",
+        choices=["auto", "layout", "semantic", "python-docx"],
+        default="auto",
+        help="DOCX engine: auto/layout/semantic/python-docx (default: auto)",
+    )
+    parser.add_argument(
+        "--math-ocr-provider",
+        choices=["mathpix", "off", "local_im2latex"],
+        default="off",
+        help="Провайдер OCR формул (default: off)",
+    )
+    parser.add_argument(
+        "--formulas-max-pages",
+        type=int,
+        default=None,
+        help="Сколько страниц отправлять в math OCR (default: env limit)",
     )
     parser.add_argument(
         "--dpi",
@@ -175,6 +205,8 @@ async def main():
     
     options = {
         "ocr": "off" if args.no_ocr else args.ocr,
+        "ocr_backend": args.ocr_backend,
+        "ocr_merge_mode": args.ocr_merge_mode,
         "ocr_force": args.ocr_force,
         "ocr_quality": args.ocr_quality,
         "ocr_preprocess": args.ocr_preprocess,
@@ -183,6 +215,9 @@ async def main():
         "images": "drop" if args.no_images else args.images,
         "images_max": args.images_max,  # None = без лимита
         "tables_mode": args.tables,
+        "math_ocr_provider": args.math_ocr_provider,
+        "formulas_max_pages": args.formulas_max_pages,
+        "docx_engine": args.docx_engine,
         "dpi": args.dpi,
         "return_docx": True,
         "return_docling_md": use_docling,
@@ -281,4 +316,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-

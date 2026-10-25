@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "pdf-docx-mcp"
 version = "0.1.0"
-description = "MCP сервер для конвертации PDF в DOCX с OCR и формулами"
+description = "HTTP сервис для конвертации PDF в DOCX/Markdown с OCR и формулами"
 requires-python = ">=3.10"
 dependencies = [
-  "mcp[fastapi]>=0.1.0",
   "docling>=0.5.0",
   "pymupdf>=1.24.7",
+  "pdf2docx>=0.5.12",
   "python-docx>=1.1.0",
   "paddleocr>=2.8.1; platform_system != 'Windows'",
   "paddlepaddle>=2.6.0; platform_system != 'Windows'",
@@ -24,6 +24,7 @@ dependencies = [
   "requests>=2.31.0",
   "uvicorn>=0.30.0",
   "fastapi>=0.111.0",
+  "python-multipart>=0.0.9",
 ]
 
 [project.optional-dependencies]
@@ -42,9 +43,9 @@ packages = ["pdf_docx_mcp"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "strict"
+testpaths = ["tests"]
 filterwarnings = [
     # PyMuPDF SWIG warnings (известная проблема на Python 3.12+)
     "ignore:builtin type Swig.*:DeprecationWarning",
     "ignore:builtin type swigvarlink.*:DeprecationWarning",
 ]
-
