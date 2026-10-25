@@ -523,9 +523,10 @@ async def test_auto_ocr_keeps_docling_table_structure(monkeypatch):
 
     assert res["status"] == "ok"
     assert res["docx"] == "fake_base64_docx"
-    assert "## Page" not in res["docling_md"]
-    assert "# Раздел 1" in res["docling_md"]
-    assert "| A | B |" in res["docling_md"]
+    assert res["docling_md"] == "\n\n".join(
+        f"Раздел {page}\n\nОшибочный тхт.\n\nA\n\nB\n\n{page}\n\nok"
+        for page in range(1, 4)
+    )
     assert any(
         item["stage"] == "deepseek_quality"
         and "accepted=True" in str(item.get("detail"))
@@ -594,7 +595,15 @@ async def test_text_only_ocr_can_skip_docling_when_deepseek_is_structured(monkey
     )
 
     assert res["status"] == "ok"
-    assert "# Раздел 1" in res["docling_md"]
+    assert res["docling_md"] == "\n\n".join(
+        f"Раздел {page}\n\n"
+        + " ".join(
+            f"Распознанный текст страницы {page}, строка {index}."
+            for index in range(80)
+        )
+        + f"\n\nA\n\nB\n\n{page}\n\nok"
+        for page in range(1, 4)
+    )
     assert any(
         item["stage"] == "deepseek_structure"
         and "skip_docling=True" in str(item.get("detail"))

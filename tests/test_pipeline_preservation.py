@@ -74,8 +74,11 @@ async def test_best_auto_runs_docling_and_docx_keeps_table_and_image(monkeypatch
 
     assert result["status"] == "ok"
     assert calls == ["docling"]
-    assert "![logo]" in result["docling_md"]
-    assert "| A | B |" in result["docling_md"]
+    assert result["docling_md"] == (
+        "Heading\n\n![logo](data:image/png;base64,"
+        + base64.b64encode(_png("red")).decode()
+        + ")\n\nA\n\nB\n\n1\n\n2"
+    )
     with zipfile.ZipFile(io.BytesIO(base64.b64decode(result["docx"]))) as archive:
         names = archive.namelist()
         xml = archive.read("word/document.xml").decode()
