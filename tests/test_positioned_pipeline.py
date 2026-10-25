@@ -40,7 +40,9 @@ def test_native_extraction_api_keeps_native_background_none():
     assert blocks[0].background_color is None
 
 
-def test_ocr_extraction_uses_ocr_textpage_and_captures_background(monkeypatch):
+def test_ocr_extraction_uses_worker_result_and_captures_background(monkeypatch):
+    from unittest.mock import MagicMock
+
     source = _pdf(blank=True, image=True)
     fake_dict = {
         "blocks": [
@@ -65,24 +67,19 @@ def test_ocr_extraction_uses_ocr_textpage_and_captures_background(monkeypatch):
             }
         ]
     }
-    original_get_text = fitz.Page.get_text
-    ocr_calls = []
+    executor = MagicMock()
 
-    def fake_ocr(self, language="eng", dpi=200, full=False):
-        ocr_calls.append((language, dpi, full))
-        return object()
+    def worker_results(worker, tasks):
+        assert worker.__name__ == "_ocr_page"
+        assert list(tasks) == [(0, "eng+rus", 200, False, False)]
+        return [(0, fake_dict, {})]
 
-    def fake_get_text(self, *args, **kwargs):
-        if kwargs.get("textpage") is not None:
-            return fake_dict
-        return original_get_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(fitz.Page, "get_textpage_ocr", fake_ocr)
-    monkeypatch.setattr(fitz.Page, "get_text", fake_get_text)
+    executor.return_value.__enter__.return_value.map.side_effect = worker_results
+    monkeypatch.setattr("pdf_docx_mcp.native_layout.ProcessPoolExecutor", executor)
     blocks = extract_native_text_blocks(
         source, ocr=True, force_ocr=False, language="eng+rus", dpi=200
     )
-    assert ocr_calls == [("eng+rus", 200, False)]
+    executor.return_value.__enter__.return_value.map.assert_called_once()
     assert blocks[0].font_name == "Arial"
     assert blocks[0].background_color == 0xFF0000
     assert blocks[0].font_color == 0xFFFFFF
@@ -106,7 +103,9 @@ def test_native_docx_keeps_blank_and_image_only_pages_and_erases_ocr_text():
     assert xml.count("<w:sectPr") >= 2
     assert "_image_" in xml
     assert "Новый текст" in xml
-    assert "<v:shape" in xml
+    root = etree.fromstring(xml.encode())
+    ns = {"wp": "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"}
+    assert root.xpath('//wp:anchor[@behindDoc="1"]', namespaces=ns)
 
 
 def test_layout_build_error_does_not_fallback_to_original_pdf(monkeypatch):
@@ -294,3 +293,46 @@ def test_code_docx_keeps_separate_lines_and_indentation():
     for fallback in root.findall('.//mc:Fallback', ns):
         fallback.getparent().remove(fallback)
     assert root.xpath('.//w:t/text()', namespaces=ns) == code.splitlines()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('recovers', [True, False])
+async def test_nonfitting_translation_retries_only_failed_source_block(monkeypatch, recovers):
+    source = _pdf()
+    blocks = [
+        NativeTextBlock('bad', 1, (30, 40, 150, 70), 'Original sentence', page_width=400, page_height=500),
+        NativeTextBlock('good', 1, (30, 100, 150, 130), 'Another sentence', page_width=400, page_height=500),
+        NativeTextBlock('code', 1, (30, 160, 150, 190), 'epochs = 5', kind='code', page_width=400, page_height=500),
+    ]
+    calls = []
+    invalid = 'Б' * 1000
+    monkeypatch.setattr(server, '_decode_base64_pdf', lambda _: source)
+    monkeypatch.setattr(server, '_get_pdf_page_count', lambda *_: 1)
+    monkeypatch.setattr(server, '_pdf_needs_ocr', lambda *_: False)
+    monkeypatch.setattr(server, 'extract_native_text_blocks', lambda *a, **k: blocks)
+    monkeypatch.setattr(server.settings, 'deepseek_ocr_url', '')
+    monkeypatch.setattr(server.settings, 'translation_base_url', 'http://gateway/v1')
+
+    def translate(items, *args):
+        calls.append([(item.block_id, item.text) for item in items])
+        if len(calls) == 1:
+            return {'bad': invalid, 'good': 'Другой текст'}
+        return {'bad': 'Перевод предложения' if recovers else invalid}
+
+    monkeypatch.setattr(server, 'translate_text_blocks', translate)
+    options = {'preserve_layout': True, 'target_language': 'Russian', 'images': 'drop', 'tables': 'off'}
+    if recovers:
+        result = await server.convert_pdf_to_docx('ignored', options)
+        xml = _xml(base64.b64decode(result['docx']))
+        assert 'Перевод предложения' in xml
+        assert 'Другой текст' in xml
+        assert 'epochs = 5' in xml
+        assert invalid not in xml
+        assert 'margin-left:30.00pt;margin-top:40.00pt;width:120.00pt;height:30.00pt' in xml
+        assert len(calls) == 2
+    else:
+        with pytest.raises(DocxBuildError, match='page block: bad'):
+            await server.convert_pdf_to_docx('ignored', options)
+        assert len(calls) == 4
+    assert calls[0] == [('bad', 'Original sentence'), ('good', 'Another sentence')]
+    assert all(call == [('bad', 'Original sentence')] for call in calls[1:])

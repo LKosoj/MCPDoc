@@ -112,3 +112,72 @@ def test_short_indented_continuation_stays_with_its_sentence():
     doc.close()
     assert len(blocks) == 1
     assert blocks[0].text.endswith('formula\nis:')
+
+
+def test_fragmented_code_line_keeps_real_lines_and_indentation(monkeypatch):
+    import fitz
+    from pdf_docx_mcp.native_layout import extract_native_text_blocks
+
+    lines = []
+    for bbox, text in [
+        ((50, 90, 90, 100), 'value'),
+        ((95, 90, 100, 100), '='),
+        ((105, 90, 120, 100), '5'),
+        ((50, 102, 150, 112), '    print(value)'),
+    ]:
+        lines.append({'bbox': bbox, 'dir': (1, 0), 'spans': [
+            {'bbox': bbox, 'text': text, 'size': 10, 'font': 'Courier', 'flags': 8}]})
+    original = fitz.Page.get_text
+
+    def fragmented(page, option='text', **kwargs):
+        if option == 'dict':
+            return {'blocks': [{'type': 0, 'bbox': (50, 90, 150, 112), 'lines': lines}]}
+        return original(page, option, **kwargs)
+
+    monkeypatch.setattr(fitz.Page, 'get_text', fragmented)
+    doc = fitz.open()
+    doc.new_page()
+    blocks = extract_native_text_blocks(doc.tobytes())
+    doc.close()
+    assert blocks[0].kind == 'code'
+    assert blocks[0].text == 'value = 5\n    print(value)'
+    assert apply_block_translations(blocks, {blocks[0].block_id: 'Неверный перевод'}) == blocks
+
+
+def test_rotated_wrapped_label_merges_across_pdf_blocks(monkeypatch):
+    import fitz
+    from pdf_docx_mcp.native_layout import extract_native_text_blocks
+
+    raw = []
+    for bbox, text in [
+        ((226, 391, 235, 436), 'serves'),
+        ((236, 426, 245, 436), 'as'),
+        ((226, 450, 235, 485), 'Ming'),
+    ]:
+        raw.append({'type': 0, 'bbox': bbox, 'lines': [
+            {'bbox': bbox, 'dir': (0, -1), 'spans': [
+                {'bbox': bbox, 'text': text, 'size': 8.5, 'font': 'Times', 'flags': 0}]}]})
+    original = fitz.Page.get_text
+
+    def fragmented(page, option='text', **kwargs):
+        return {'blocks': raw} if option == 'dict' else original(page, option, **kwargs)
+
+    monkeypatch.setattr(fitz.Page, 'get_text', fragmented)
+    doc = fitz.open()
+    doc.new_page()
+    blocks = extract_native_text_blocks(doc.tobytes())
+    doc.close()
+    assert {b.text for b in blocks} == {'serves\nas', 'Ming'}
+    label = next(b for b in blocks if b.text.startswith('serves'))
+    assert label.bbox == (226, 391, 245, 436)
+    assert label.rotation == 270
+
+
+def test_page_numbers_remain_original_while_body_text_is_translated():
+    blocks = [
+        _block('roman', 1, (378, 35, 385, 44), 'xi'),
+        _block('arabic', 1, (378, 800, 385, 810), '12'),
+        _block('body', 1, (50, 300, 120, 315), 'xi'),
+    ]
+    result = apply_block_translations(blocks, {'roman': 'ксилема', 'arabic': 'двенадцать', 'body': 'текст'})
+    assert [b.text for b in result] == ['xi', '12', 'текст']

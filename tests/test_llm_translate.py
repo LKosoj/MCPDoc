@@ -333,7 +333,7 @@ def test_single_block_with_invalid_json_uses_plain_text_without_losing_quotes(mo
     assert len(calls) == 2
 
 
-def test_block_translation_does_not_hide_truncated_or_empty_responses(monkeypatch):
+def test_block_translation_does_not_hide_empty_responses(monkeypatch):
     import pytest
     from pdf_docx_mcp.llm_translate import _call_openai_chat_blocks
 
@@ -349,7 +349,7 @@ def test_block_translation_does_not_hide_truncated_or_empty_responses(monkeypatc
             return {'choices': [{'message': {'content': self.content}, 'finish_reason': self.finish_reason}]}
 
     monkeypatch.setattr('pdf_docx_mcp.llm_translate._call_openai_chat', lambda *args: pytest.fail('Plain-text fallback must not accept incomplete output'))
-    for content, reason, message in [('[{', 'length', 'truncated'), ('', 'stop', 'empty message')]:
+    for content, reason, message in [('', 'stop', 'empty message')]:
         monkeypatch.setattr('pdf_docx_mcp.llm_translate.requests.post', lambda *args, **kwargs: Response(content, reason))
         with pytest.raises(RuntimeError, match=message):
             _call_openai_chat_blocks([TextBlockForTranslation('b1', 'Source')], 'Russian', '', TranslationConfig('http://gateway/v1', None, 'model'))
@@ -586,3 +586,81 @@ def test_empty_block_recovery_does_not_accept_empty_plain_translation(monkeypatc
     with pytest.raises(RuntimeError, match="empty message content"):
         _call_openai_chat_blocks([TextBlockForTranslation("b1", "Source")], "Russian", "", TranslationConfig("http://gateway/v1", None, "model"))
     assert len(calls) == 2
+
+
+def test_truncated_batches_are_retranslated_in_smaller_groups(monkeypatch):
+    import json as json_module
+    from pdf_docx_mcp.llm_translate import _call_openai_chat_blocks
+
+    calls = []
+
+    class Response:
+        def __init__(self, content, reason):
+            self.content, self.reason = content, reason
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'choices': [{'message': {'content': self.content}, 'finish_reason': self.reason}]}
+
+    def post(url, json, headers, timeout):
+        assert json['max_tokens'] == 32_000 and timeout == 200
+        prompt = json['messages'][1]['content']
+        items = json_module.loads(prompt.split('<blocks_json>\n')[1].split('\n</blocks_json>')[0])
+        calls.append([item['id'] for item in items])
+        if len(items) > 1:
+            return Response('[{"id":"b1","text":"Обрезанный текст"}]', 'length')
+        return Response(json_module.dumps([{'id': items[0]['id'], 'text': 'Перевод ' + items[0]['text']}]), 'stop')
+
+    monkeypatch.setattr('pdf_docx_mcp.llm_translate.requests.post', post)
+    blocks = [TextBlockForTranslation('b' + str(i), 'Source ' + str(i)) for i in range(1, 5)]
+    result = _call_openai_chat_blocks(blocks, 'Russian', '', TranslationConfig('http://gateway/v1', None, 'model', max_tokens=32_000, timeout_ms=200_000))
+    assert result == {b.block_id: 'Перевод ' + b.text for b in blocks}
+    assert calls == [['b1', 'b2', 'b3', 'b4'], ['b1', 'b2'], ['b1'], ['b2'], ['b3', 'b4'], ['b3'], ['b4']]
+
+
+def test_truncated_single_block_uses_fresh_complete_translation(monkeypatch):
+    from pdf_docx_mcp.llm_translate import _call_openai_chat_blocks
+
+    calls = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            complete = len(calls) == 3
+            return {'choices': [{'message': {'content': 'Полный перевод' if complete else 'Неполный'}, 'finish_reason': 'stop' if complete else 'length'}]}
+
+    def post(url, json, headers, timeout):
+        calls.append(json['messages'][1]['content'])
+        return Response()
+
+    monkeypatch.setattr('pdf_docx_mcp.llm_translate.requests.post', post)
+    result = _call_openai_chat_blocks([TextBlockForTranslation('b1', 'Source')], 'Russian', '', TranslationConfig('http://gateway/v1', None, 'model'))
+    assert result == {'b1': 'Полный перевод'}
+    assert len(calls) == 3 and '<blocks_json>' in calls[0]
+    assert all('<fragment>\nSource\n</fragment>' in prompt for prompt in calls[1:])
+
+
+def test_plain_translation_retries_truncation_but_remains_bounded(monkeypatch):
+    import pytest
+
+    calls = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'choices': [{'message': {'content': 'Неполный'}, 'finish_reason': 'length'}]}
+
+    def post(*args, **kwargs):
+        calls.append(kwargs['json'])
+        return Response()
+
+    monkeypatch.setattr('pdf_docx_mcp.llm_translate.requests.post', post)
+    with pytest.raises(RuntimeError, match='truncated'):
+        _call_openai_chat('Source', 'Russian', '', TranslationConfig('http://gateway/v1', None, 'model'))
+    assert len(calls) == 3

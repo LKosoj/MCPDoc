@@ -427,3 +427,42 @@ def test_formula_verification_accepts_equivalent_hyphen_without_model_retry(monk
     config = formula_layout.TranslationConfig('http://test', '', 'test', concurrency=1)
     assert formula_layout._verify_formulas([source], config, None) == {'eq': latex}
     assert len(calls) == 1
+
+
+def test_equation_label_does_not_crop_formula_tail_outside_member_bounds(monkeypatch):
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=200)
+    page.insert_text((50, 100), 'x=1', fontsize=12)
+    page.insert_text((100, 102), '+b1', fontsize=12)
+    page.insert_text((250, 100), '(2.24)', fontsize=12)
+    pdf = doc.tobytes()
+    spans = [span for block in page.get_text('dict')['blocks'] if block['type'] == 0
+             for line in block['lines'] for span in line['spans']]
+    blocks = [NativeTextBlock(str(i), 1, tuple(span['bbox']), span['text'],
+                              page_width=400, page_height=200) for i, span in enumerate(spans)]
+    captured = []
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {'raw_pages': ['<|ref|>equation<|/ref|><|det|>[[120,420,900,510]]<|/det|>x=1+b_1 \\quad (2.24)']}
+
+    monkeypatch.setattr(formula_layout.requests, 'post', lambda *a, **k: Response())
+    monkeypatch.setattr(formula_layout, '_is_display_formula_line', lambda _: True)
+
+    def verify(sources, *args):
+        captured.extend(sources)
+        return {item['id']: item['text'] for item in sources}
+
+    monkeypatch.setattr(formula_layout, '_verify_formulas', verify)
+    result = formula_layout.restore_formula_layout(blocks, pdf, 'http://ocr', verification_config=True)
+    text = ''.join(g['text'] for g in captured[0]['glyphs'])
+    assert text == 'x=1+b1'
+    assert '(2.24)' not in text
+    formula = next(block for block in result if block.kind == 'math')
+    assert formula.bbox[2] > 110
+    assert formula.bbox[2] < 250
+    assert any(block.text == '(2.24)' for block in result)
+    assert not any(block.text == '+b1' for block in result)

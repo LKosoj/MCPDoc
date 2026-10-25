@@ -76,7 +76,7 @@ def test_ocr_fragments_join_within_a_line_but_keep_columns_separate():
         lines.append({"bbox": bbox, "spans": [{"bbox": bbox, "text": text, "font": "GlyphLessFont", "size": 12}]})
     result = _split_independent_lines({"lines": lines}, 600)
     assert len(result) == 2
-    assert result[0][1] == "This is\na scanned document."
+    assert result[0][1] == "This is a scanned document."
     assert result[1][1] == "Right column."
 
 
@@ -354,3 +354,348 @@ def test_ocr_fragments_at_same_left_edge_do_not_create_zero_width_box():
               NativeTextBlock('paragraph', 1, (917.18646, 325.2, 1605, 397),
                               'А до этого какие-то проблемы с чудовищами случались? — Бывали иногда!', font_size=39.8, background_color=0xFFFFFF)]
     assert _xml(_build_docx_with_native_layout(blocks, doc.tobytes())).count('<wps:txbx>') == 1
+
+
+def test_diagram_translation_uses_its_cell_width_without_moving_text():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=60)
+    page.draw_rect(fitz.Rect(10, 10, 41, 20))
+    page.draw_rect(fitz.Rect(41, 10, 75, 20))
+    blocks = [
+        NativeTextBlock('start', 1, (20, 12, 30, 17.32), 'Начало', font_size=5.32),
+        NativeTextBlock('text', 1, (50, 12, 60, 17.32), 'Текст', font_size=5.32),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    anchors = root.xpath('//wp:anchor', namespaces=ns)
+    for anchor, block, right in zip(anchors, blocks, (40, 74)):
+        x = int(anchor.find('wp:positionH/wp:posOffset', ns).text) / 12700
+        y = int(anchor.find('wp:positionV/wp:posOffset', ns).text) / 12700
+        extent = anchor.find('wp:extent', ns)
+        assert x == block.bbox[0] and y == block.bbox[1]
+        assert x + int(extent.get('cx')) / 12700 == right
+        assert abs(int(extent.get('cy')) / 12700 - 5.32) < 0.001
+    assert 'Начало' in _xml(_build_docx_with_native_layout(blocks, doc.tobytes()))
+
+
+def test_frame_with_multiple_labels_keeps_original_text_bounds():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=60)
+    page.draw_rect(fitz.Rect(10, 10, 90, 30))
+    blocks = [
+        NativeTextBlock('left', 1, (20, 12, 40, 22), 'Left', font_size=8),
+        NativeTextBlock('right', 1, (55, 12, 80, 22), 'Right', font_size=8),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    widths = root.xpath('//wp:anchor/wp:extent/@cx', namespaces=ns)
+    assert [int(width) / 12700 for width in widths] == [20, 25]
+
+
+def test_diagram_label_wraps_into_free_space_above_next_row():
+    from lxml import etree
+
+    # Long labels still require box expansion with the current 1 pt minimum font.
+
+    for quad in (False, True):
+        doc = fitz.open()
+        page = doc.new_page(width=100, height=70)
+        frame = fitz.Rect(10, 10, 90, 55)
+        if quad:
+            page.draw_quad(fitz.Quad(frame.tl, frame.bl, frame.tr, frame.br))
+        else:
+            page.draw_rect(frame)
+        blocks = [
+            NativeTextBlock('input', 1, (20, 15, 50, 19.79), 'Входное кодирование ' * 20, font_size=4.79, font_name='Times New Roman'),
+            NativeTextBlock('next', 1, (20, 35, 65, 42), 'Next row', font_size=6),
+        ]
+        root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+        ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+        anchors = root.xpath('//wp:anchor', namespaces=ns)
+        first = anchors[0]
+        assert int(first.find('wp:positionH/wp:posOffset', ns).text) / 12700 == 20
+        assert int(first.find('wp:positionV/wp:posOffset', ns).text) / 12700 == 15
+        extent = first.find('wp:extent', ns)
+        assert int(extent.get('cx')) / 12700 == 30
+        assert 15 + int(extent.get('cy')) / 12700 == 34
+        assert int(anchors[1].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 35
+        assert int(anchors[1].find('wp:extent', ns).get('cy')) / 12700 == 7
+
+
+def test_diagram_label_does_not_expand_over_an_immediate_next_row():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=70)
+    page.draw_rect(fitz.Rect(10, 10, 90, 55))
+    blocks = [
+        NativeTextBlock('input', 1, (20, 15, 50, 19.79), 'Входное кодирование', font_size=4.79, font_name='Times New Roman'),
+        NativeTextBlock('next', 1, (20, 20, 65, 27), 'Next row', font_size=6),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    anchors = root.findall('.//wp:anchor', ns)
+    assert int(anchors[0].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 15
+    assert int(anchors[0].find('wp:extent', ns).get('cy')) / 12700 == 4.79
+    assert int(anchors[1].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 20
+
+
+def test_centered_diagram_label_can_use_both_sides_of_its_cell():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=70)
+    page.draw_rect(fitz.Rect(10, 10, 26, 20))
+    block = NativeTextBlock('love', 1, (14, 12, 22, 16.79), 'самосовершенствование', font_size=4.79, font_name='Times New Roman')
+    root = etree.fromstring(_xml(_build_docx_with_native_layout([block], doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing', 'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+    anchor = root.find('.//wp:anchor', ns)
+    x = int(anchor.find('wp:positionH/wp:posOffset', ns).text) / 12700
+    width = int(anchor.find('wp:extent', ns).get('cx')) / 12700
+    assert x == 11 and width == 14
+    assert x + width / 2 == 18
+    assert anchor.find('.//w:jc', ns).get('{'+ns['w']+'}val') == 'center'
+
+
+def test_unframed_diagram_label_uses_gap_before_next_cell():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=70)
+    page.draw_rect(fitz.Rect(52, 10, 70, 20))
+    blocks = [
+        NativeTextBlock('input', 1, (20, 12, 40, 16.79), 'самосовершенствование' * 2, font_size=4.79, font_name='Times New Roman'),
+        NativeTextBlock('cell', 1, (55, 12, 60, 16.79), 'X', font_size=4.79),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    anchor = root.find('.//wp:anchor', ns)
+    assert int(anchor.find('wp:positionH/wp:posOffset', ns).text) / 12700 == 20
+    assert int(anchor.find('wp:extent', ns).get('cx')) / 12700 == 31
+    assert int(anchor.find('wp:extent', ns).get('cy')) / 12700 == 4.79
+
+
+def test_unframed_label_cannot_expand_through_nearer_text():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=70)
+    page.draw_rect(fitz.Rect(80, 10, 95, 20))
+    blocks = [
+        NativeTextBlock('input', 1, (20, 12, 40, 16.79), 'Входное кодирование', font_size=4.79, font_name='Times New Roman'),
+        NativeTextBlock('next', 1, (45, 12, 70, 18), 'Other text', font_size=4.79),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    anchors = root.findall('.//wp:anchor', ns)
+    assert int(anchors[0].find('wp:positionH/wp:posOffset', ns).text) / 12700 == 20
+    assert int(anchors[0].find('wp:extent', ns).get('cx')) / 12700 <= 24
+    assert int(anchors[1].find('wp:positionH/wp:posOffset', ns).text) / 12700 == 45
+    assert int(anchors[1].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 12
+
+
+def test_unframed_note_uses_its_column_without_moving_other_elements():
+    from lxml import etree
+
+    doc = fitz.open()
+    doc.new_page(width=300, height=100)
+    blocks = [
+        NativeTextBlock('note', 1, (20, 10, 40, 20), 'Примечание' * 4, font_size=10, bold=True, font_name='Times New Roman'),
+        NativeTextBlock('body', 1, (20, 30, 90, 50), 'Text in this column', font_size=8),
+        NativeTextBlock('other-column', 1, (120, 10, 280, 60), 'Another column', font_size=8),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing',
+          'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+    anchors = root.findall('.//wp:anchor', ns)
+    note = anchors[0]
+    assert int(note.find('wp:positionH/wp:posOffset', ns).text) / 12700 == 20
+    assert int(note.find('wp:positionV/wp:posOffset', ns).text) / 12700 == 10
+    assert int(note.find('wp:extent', ns).get('cx')) / 12700 == 70
+    assert int(note.find('wp:extent', ns).get('cy')) / 12700 == 10
+    assert 0 < int(note.find('.//w:sz', ns).get('{'+ns['w']+'}val')) <= 20
+    assert int(anchors[1].find('wp:positionH/wp:posOffset', ns).text) / 12700 == 120
+    assert int(anchors[2].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 30
+
+
+def test_unframed_label_cannot_expand_over_an_image():
+    import pytest
+    from pdf_docx_mcp.docx_gen import DocxBuildError
+
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=100)
+    image = io.BytesIO()
+    Image.new('RGB', (20, 20), 'red').save(image, format='PNG')
+    page.insert_image(fitz.Rect(42, 10, 80, 30), stream=image.getvalue())
+    block = NativeTextBlock('note', 1, (20, 10, 40, 20), 'Оченьдлинноепримечание' * 3, font_size=10)
+    with pytest.raises(DocxBuildError, match='note'):
+        _build_docx_with_native_layout([block], doc.tobytes())
+
+
+def test_diagram_label_can_wrap_upward_without_crossing_shape_below():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_rect(fitz.Rect(67, 36, 111, 55))
+    blocks = [
+        NativeTextBlock('label', 1, (70, 30, 103, 34.66), 'восстановление предложений ' * 20,
+                        font_size=4.66, font_name='Times New Roman'),
+        NativeTextBlock('body', 1, (70, 60, 110, 80), 'Next paragraph', font_size=8),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing',
+          'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+    anchors = root.findall('.//wp:anchor', ns)
+    label = anchors[0]
+    y = int(label.find('wp:positionV/wp:posOffset', ns).text) / 12700
+    height = int(label.find('wp:extent', ns).get('cy')) / 12700
+    assert 20 < y < 30
+    assert abs(y + height - 34.66) < 0.001
+    assert int(label.find('wp:positionH/wp:posOffset', ns).text) / 12700 == 70
+    assert int(label.find('wp:extent', ns).get('cx')) / 12700 <= 40
+    assert 0 < int(label.find('.//w:sz', ns).get('{'+ns['w']+'}val')) <= 9
+    assert int(anchors[1].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 60
+
+
+def test_diagram_label_cannot_wrap_into_text_above():
+    import pytest
+    from pdf_docx_mcp.docx_gen import DocxBuildError
+
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_rect(fitz.Rect(67, 36, 111, 55))
+    blocks = [
+        NativeTextBlock('above', 1, (70, 25, 110, 29.5), 'Other text', font_size=4),
+        NativeTextBlock('label', 1, (70, 30, 103, 34.66), 'восстановление предложений ' * 20,
+                        font_size=4.66, font_name='Times New Roman'),
+        NativeTextBlock('body', 1, (70, 60, 110, 80), 'Next paragraph', font_size=8),
+    ]
+    with pytest.raises(DocxBuildError, match='label'):
+        _build_docx_with_native_layout(blocks, doc.tobytes())
+
+
+def test_upward_wrap_respects_already_expanded_label_above():
+    import pytest
+    from pdf_docx_mcp.docx_gen import DocxBuildError
+
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_rect(fitz.Rect(97, 36, 141, 55))
+    blocks = [
+        NativeTextBlock('above', 1, (60, 24, 80, 28), 'Примечание' * 4, font_size=4, bold=True),
+        NativeTextBlock('label', 1, (100, 30, 133, 34.66), 'восстановление предложений ' * 20,
+                        font_size=4.66, font_name='Times New Roman'),
+        NativeTextBlock('body', 1, (60, 60, 140, 80), 'Next paragraph', font_size=8),
+    ]
+    with pytest.raises(DocxBuildError, match='label'):
+        _build_docx_with_native_layout(blocks, doc.tobytes())
+
+
+def test_text_inside_diagram_cell_does_not_define_caption_column():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=200, height=100)
+    page.draw_rect(fitz.Rect(75, 36, 111, 55))
+    blocks = [
+        NativeTextBlock('label', 1, (78, 30, 104, 34.66), 'текстовая последовательность ' * 20,
+                        font_size=4.66, font_name='Times New Roman'),
+        NativeTextBlock('cell-text', 1, (77, 42, 108, 48), 'natural language', font_size=4.66),
+        NativeTextBlock('other-label', 1, (120, 30, 155, 34.66), 'Other', font_size=4.66),
+        NativeTextBlock('body', 1, (40, 65, 160, 90), 'Next paragraph', font_size=8),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    label = root.find('.//wp:anchor', ns)
+    assert int(label.find('wp:extent', ns).get('cx')) / 12700 == 41
+    assert int(label.find('wp:positionH/wp:posOffset', ns).text) / 12700 == 78
+    y = int(label.find('wp:positionV/wp:posOffset', ns).text) / 12700
+    height = int(label.find('wp:extent', ns).get('cy')) / 12700
+    assert y < 30 and abs(y + height - 34.66) < 0.001
+
+
+def test_multiline_word_can_use_horizontal_space_in_shared_cell():
+    from lxml import etree
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=70)
+    page.draw_rect(fitz.Rect(10, 10, 48, 50))
+    blocks = [
+        NativeTextBlock('first', 1, (20, 15, 38, 26.4), 'самосовершенствование' * 2,
+                        font_size=4.66, font_name='Times New Roman'),
+        NativeTextBlock('next', 1, (20, 28.4, 37, 33.06), 'learning', font_size=4.66),
+    ]
+    root = etree.fromstring(_xml(_build_docx_with_native_layout(blocks, doc.tobytes())).encode())
+    ns = {'wp': 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'}
+    anchors = root.findall('.//wp:anchor', ns)
+    first = anchors[0]
+    assert int(first.find('wp:positionH/wp:posOffset', ns).text) / 12700 == 20
+    assert int(first.find('wp:positionV/wp:posOffset', ns).text) / 12700 == 15
+    assert int(first.find('wp:extent', ns).get('cx')) / 12700 == 27
+    assert 15 + int(first.find('wp:extent', ns).get('cy')) / 12700 == 27.4
+    assert int(anchors[1].find('wp:positionV/wp:posOffset', ns).text) / 12700 == 28.4
+
+
+def test_shared_cell_width_expansion_stops_at_vertical_divider():
+    import pytest
+    from pdf_docx_mcp.docx_gen import DocxBuildError
+
+    doc = fitz.open()
+    page = doc.new_page(width=100, height=70)
+    page.draw_rect(fitz.Rect(10, 10, 48, 50))
+    page.draw_line(fitz.Point(42, 10), fitz.Point(42, 50))
+    blocks = [
+        NativeTextBlock('first', 1, (20, 15, 38, 26.4), 'самосовершенствование' * 2,
+                        font_size=4.66, font_name='Times New Roman'),
+        NativeTextBlock('next', 1, (20, 28.4, 37, 33.06), 'learning', font_size=4.66),
+    ]
+    with pytest.raises(DocxBuildError, match='first'):
+        _build_docx_with_native_layout(blocks, doc.tobytes())
+
+
+def test_native_justified_words_join_before_translation():
+    lines = []
+    for bbox, text in [
+        ((100, 90, 135, 100), 'contains'),
+        ((143.5, 90, 148, 100), 'a'),
+        ((156.5, 90, 187, 100), 'relation'),
+        ((310, 90, 380, 100), 'Other cell'),
+    ]:
+        lines.append({'bbox': bbox, 'dir': (1, 0),
+                      'spans': [{'bbox': bbox, 'text': text, 'size': 10}]})
+    result = _split_independent_lines({'lines': lines}, 600)
+    assert [item[1] for item in result] == ['contains a relation', 'Other cell']
+
+
+def test_rotated_table_groups_wrapped_text_in_its_own_cell():
+    lines = []
+    for bbox, text in [
+        ((226, 501, 235, 531), 'Yao'),
+        ((226, 450, 235, 485), 'Ming'),
+        ((226, 391, 235, 436), 'serves'),
+        ((236, 426, 245, 436), 'as'),
+    ]:
+        lines.append({'bbox': bbox, 'dir': (0, -1),
+                      'spans': [{'bbox': bbox, 'text': text, 'size': 8.5}]})
+    result = _split_independent_lines({'lines': lines}, 600)
+    assert [item[1] for item in result] == ['Yao', 'Ming', 'serves\nas']
+    assert result[-1][0] == (226, 391, 245, 436)
+
+
+def test_native_fragments_keep_source_word_order_with_different_font_bounds():
+    lines = []
+    for bbox, text in [
+        ((50, 90.7, 85, 100), 'The text'),
+        ((93, 90.7, 128, 100), 'contains'),
+        ((136, 90, 180, 101), 'a triplet'),
+        ((50, 102, 180, 113), 'on the next line.'),
+    ]:
+        lines.append({'bbox': bbox, 'dir': (1, 0),
+                      'spans': [{'bbox': bbox, 'text': text, 'size': 10}]})
+    result = _split_independent_lines({'lines': lines}, 600)
+    assert result[0][1] == 'The text contains a triplet\non the next line.'
